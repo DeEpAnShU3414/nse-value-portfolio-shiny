@@ -1,0 +1,150 @@
+name: Build and Deploy Shinylive Dashboard
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'app/**'
+      - 'data/rds/dashboard_data.rds'
+      - 'scripts/08_export_shinylive.R'
+      - '.github/workflows/deploy-shinylive.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and Verify Shinylive Export
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify clean deployment sources (no reports, ZIPs, or stale identity)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in app/app.R app/fa_functions.R data/rds/dashboard_data.rds scripts/08_export_shinylive.R; do
+            if [ ! -s "$f" ]; then
+              echo "ERROR: Required file missing or empty: $f"
+              exit 1
+            fi
+          done
+          if [ -d "reports" ] || compgen -G "*.zip" > /dev/null; then
+            echo "ERROR: Academic reports/ or ZIP archives must not be included in the Pages repository."
+            exit 1
+          fi
+          CHECK_PATHS="app/ scripts/"
+          if [ -f "README.md" ]; then CHECK_PATHS="$CHECK_PATHS README.md"; fi
+          if grep -rnE "github\.io|github\.com" $CHECK_PATHS; then
+            echo "ERROR: External GitHub URL detected in app/ or scripts/."
+            exit 1
+          fi
+          grep -q "Deepanshu Kumbhare" app/app.R
+          grep -q "HD2522338" app/app.R
+          grep -q "BIMHRD" app/app.R
+          grep -q "HD2522338" scripts/08_export_shinylive.R
+
+      - name: Set up R environment
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.4.2'
+          use-public-rspm: true
+
+      - name: Install required R packages
+        run: |
+          Rscript -e '
+            pkgs <- c("shiny", "bslib", "dplyr", "tidyr", "plotly", "DT", "zoo", "quadprog", "shinylive", "jsonlite", "xml2")
+            miss <- setdiff(pkgs, rownames(installed.packages()))
+            if (length(miss) > 0) {
+              install.packages(miss, Ncpus = 2)
+            }
+            ok <- vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)
+            if (!all(ok)) {
+              stop("Failed to install/load required packages: ", paste(pkgs[!ok], collapse = ", "))
+            }
+            cat("All required packages installed and verified:\n")
+            for (p in pkgs) cat(sprintf("  - %-12s %s\n", p, as.character(packageVersion(p))))
+          '
+
+      - name: Generate Shinylive static export (docs/)
+        run: |
+          Rscript scripts/08_export_shinylive.R
+
+      - name: Verify docs/index.html, app.json, and all referenced assets
+        run: |
+          Rscript -e '
+            stopifnot(dir.exists("docs"))
+            for (req in c("docs/index.html", "docs/app.json", "docs/.nojekyll")) {
+              if (!file.exists(req)) stop("Missing generated file: ", req)
+            }
+            if (file.info("docs/index.html")$size <= 0) stop("docs/index.html is empty")
+            if (file.info("docs/app.json")$size <= 0) stop("docs/app.json is empty")
+
+            html_txt <- paste(readLines("docs/index.html", warn = FALSE, encoding = "UTF-8"), collapse = "\n")
+            if (!grepl("Value Portfolio Dashboard - HD2522338", html_txt, fixed = TRUE)) {
+              stop("Expected page title HD2522338 not found in docs/index.html")
+            }
+
+            doc <- xml2::read_html("docs/index.html")
+            refs <- c(
+              xml2::xml_attr(xml2::xml_find_all(doc, "//*[@src]"), "src"),
+              xml2::xml_attr(xml2::xml_find_all(doc, "//*[@href]"), "href")
+            )
+            refs <- unique(refs[!is.na(refs) & nzchar(refs)])
+            local_refs <- refs[!grepl("^(https?:|data:|mailto:|#|//)", refs)]
+            local_refs <- sub("[?#].*$", "", local_refs)
+            local_refs <- sub("^\\./", "", local_refs)
+            for (r in local_refs) {
+              target <- file.path("docs", r)
+              if (!file.exists(target) && !dir.exists(target)) {
+                stop("Broken asset reference in docs/index.html: ", r)
+              }
+            }
+            cat("Verified", length(local_refs), "local asset references in docs/index.html\n")
+
+            app_bundle <- jsonlite::fromJSON("docs/app.json", simplifyVector = TRUE)
+            bundled_names <- basename(app_bundle$name)
+            for (bf in c("app.R", "fa_functions.R", "dashboard_data.rds")) {
+              if (!bf %in% bundled_names) stop("Missing file inside docs/app.json: ", bf)
+            }
+            app_r_text <- app_bundle$content[bundled_names == "app.R"][1]
+            for (id_str in c("Deepanshu Kumbhare", "HD2522338", "BIMHRD")) {
+              if (!grepl(id_str, app_r_text, fixed = TRUE)) {
+                stop("Expected student identity not found in bundled app.R: ", id_str)
+              }
+            }
+
+            all_docs_files <- list.files("docs", recursive = TRUE, all.files = TRUE)
+            if (!any(grepl("\\.wasm$", all_docs_files))) stop("No .wasm webR binaries found in docs/")
+            if (!any(grepl("\\.js$", all_docs_files))) stop("No .js assets found in docs/")
+            if (!any(grepl("\\.css$", all_docs_files))) stop("No .css assets found in docs/")
+            cat("Shinylive docs/ export verified (", length(all_docs_files), "files total).\n")
+          '
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
